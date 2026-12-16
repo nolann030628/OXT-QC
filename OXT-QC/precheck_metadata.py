@@ -32,6 +32,11 @@ this tool performs the following checks (see ``--help``):
      ``type``) is complete;
   6. ``hand_joints`` and ``hand_joints_idx`` are paired and shape-consistent;
   7. optional ``supplementary_joints`` / ``supplementary_tactile`` presence;
+  8. state keys (``<side>_wrist_pose`` / ``_hand_joints`` / ``_arm_joints`` /
+     ``supplementary_joints``) and their optional ``*_action`` counterparts
+     have matching shapes; state keys without an action are reported;
+     actions must be finite floats and must not be the state shifted in time;
+     state and action must be absolute (no deltas, no per-episode origin);
 
 and finally writes to the output directory:
 
@@ -85,7 +90,7 @@ except ImportError as exc:  # pragma: no cover - dependency guard
         f"(import error: {exc})"
     )
 
-__version__ = "1.0.0"
+__version__ = "2.1.0"
 
 # --------------------------------------------------------------------------- #
 # Constants describing the OXT standard layout.
@@ -108,6 +113,32 @@ VALID_TACTILE_TYPES = {"state", "binary", "image", "matrix"}
 
 # Optional / supplementary keys we probe for.
 SUPPLEMENTARY_KEYS = ("supplementary_joints", "supplementary_tactile")
+
+# Motion keys store *state* by default; the matching action (e.g. the PID
+# target) uses the same key plus ``_action`` and must have the same shape.
+ACTION_SUFFIX = "_action"
+STATE_KEY_RE = re.compile(
+    r"^(?:(?:left|right)_(?:wrist_pose|hand_joints|arm_joints)|supplementary_joints)$"
+)
+
+# Website label added automatically when any action key is present.
+PID_ACTION_LABEL = "pid_action_involved"
+
+# An action that equals its state shifted by up to this many frames (in either
+# direction) carries no controller information and must be removed.
+MAX_ACTION_SHIFT = 30
+# Residual RMS relative to the state's RMS deviation below which an episode
+# counts as a shifted copy. Real controller targets differ from the measured
+# state by tracking error, which is orders of magnitude larger than this.
+ACTION_SHIFT_RTOL = 1e-4
+# Episodes sampled per pair for the shift test.
+ACTION_SHIFT_MAX_EPISODES = 200
+# Actions must be absolute targets. RMS(action - state) / RMS(action) is far
+# below 1 for an absolute target and far above 1 for a delta, which sits near
+# zero instead of near the state.
+ACTION_DELTA_SCORE = 1.0
+# State keys that must not be re-zeroed at the start of every episode.
+STATE_ORIGIN_KEY_RE = re.compile(r"^(?:left|right)_(?:wrist_pose|arm_joints)$")
 
 # Factor above the median per-step delta that counts as a timestamp gap (断层).
 DEFAULT_GAP_FACTOR = 3.0
@@ -351,7 +382,19 @@ def _build_dict_export(
     key_info: dict[str, dict[str, Any]],
     meta_key_info: dict[str, dict[str, Any]],
     constant_like: dict[str, Any],
+    state_action: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    # state key -> its action key (None when the state has no action).
+    state_to_action = {
+        **{k: None for k in (state_action or {}).get("state_only", [])},
+        **{p["state"]: p["action"] for p in (state_action or {}).get("pairs", [])},
+    }
+    action_to_state = {a: s for s, a in state_to_action.items() if a is not None}
+    action_checks = {
+        p["action"]: {k: p[k] for k in ("nonfinite_count", "state_shift_check", "state_delta_check") if k in p}
+        for p in (state_action or {}).get("pairs", [])
+    }
+    origin_checks = (state_action or {}).get("state_origin", {})
     out: dict[str, Any] = {}
     for key, info in key_info.items():
         entry: dict[str, Any] = {
@@ -363,6 +406,13 @@ def _build_dict_export(
         if key in constant_like:
             extra = {k: v for k, v in constant_like[key].items() if k not in ("shape", "dtype")}
             entry.update(extra)
+        if key in state_to_action:
+            entry["action_key"] = state_to_action[key]
+            if key in origin_checks:
+                entry["state_origin_check"] = origin_checks[key]
+        elif key in action_to_state:
+            entry["state_key"] = action_to_state[key]
+            entry.update(action_checks.get(key, {}))
         out[key] = entry
 
     for key, info in meta_key_info.items():
@@ -590,6 +640,11 @@ def check_dataset(zarr_path: Path, gap_factor: float = DEFAULT_GAP_FACTOR) -> tu
     # --- 7. constant-like keys ------------------------------------------- #
     constant_like_summary = _check_constant_like_keys(data, data_keys, report)
 
+    # --- 7b. state / action pairs ---------------------------------------- #
+    state_action_summary = _check_state_action(data_keys, key_info, report)
+    _check_action_values(data, state_action_summary, episode_ends, report)
+    _check_state_origin(data, state_action_summary, episode_ends, report)
+
     # --- 8. supplementary ------------------------------------------------- #
     supp_summary: dict[str, Any] = {}
     for sk in SUPPLEMENTARY_KEYS:
@@ -623,8 +678,11 @@ def check_dataset(zarr_path: Path, gap_factor: float = DEFAULT_GAP_FACTOR) -> tu
         "hand_joints": hand_summary,
         "constant_like_keys": constant_like_summary,
         "supplementary": supp_summary,
+        "state_action": state_action_summary,
         "instructions": _instruction_samples(data, data_keys),
-        "dict_export": _build_dict_export(key_info, meta_key_info, constant_like_summary),
+        "dict_export": _build_dict_export(
+            key_info, meta_key_info, constant_like_summary, state_action_summary,
+        ),
         "precheck_passed": report.passed,
     })
 
@@ -852,6 +910,266 @@ def _check_hand_joints(
     return summary
 
 
+def _check_state_action(
+    data_keys: list[str],
+    key_info: dict[str, dict[str, Any]],
+    report: DatasetReport,
+) -> dict[str, Any]:
+    """Pair each state key with its ``*_action`` key and compare shapes."""
+    keys = set(data_keys)
+    state_keys = sorted(k for k in keys if STATE_KEY_RE.match(k))
+    action_keys = sorted(
+        k for k in keys
+        if k.endswith(ACTION_SUFFIX) and STATE_KEY_RE.match(k[: -len(ACTION_SUFFIX)])
+    )
+    pairs: list[dict[str, Any]] = []
+    state_only: list[str] = []
+    for sk in state_keys:
+        ak = sk + ACTION_SUFFIX
+        if ak not in keys:
+            state_only.append(sk)
+            continue
+        s_shape, a_shape = key_info[sk]["shape"], key_info[ak]["shape"]
+        pairs.append({"state": sk, "action": ak, "state_shape": s_shape, "action_shape": a_shape})
+        if s_shape != a_shape:
+            report.add(
+                f"state_action::{sk}", FAIL,
+                f"'{ak}' shape {a_shape} differs from state '{sk}' shape {s_shape}",
+                state_shape=s_shape, action_shape=a_shape,
+            )
+        else:
+            report.add(f"state_action::{sk}", PASS, f"'{sk}' paired with '{ak}' {s_shape}")
+    action_only = [ak for ak in action_keys if ak[: -len(ACTION_SUFFIX)] not in keys]
+    for ak in action_only:
+        report.add(
+            f"state_action::{ak}", WARN,
+            f"'{ak}' present but its state key '{ak[: -len(ACTION_SUFFIX)]}' is missing",
+        )
+    if state_only:
+        report.add(
+            "state_action_coverage", WARN,
+            f"{len(state_only)} state key(s) have no '*_action' counterpart; "
+            "provide the action if the raw data has it, otherwise tell your contact person",
+            state_only=state_only,
+        )
+    elif state_keys:
+        report.add("state_action_coverage", PASS, "every state key has an action counterpart")
+    return {
+        "has_action": bool(action_keys),
+        "action_keys": action_keys,
+        "pairs": pairs,
+        "state_only": state_only,
+        "action_only": action_only,
+    }
+
+
+def _episode_bounds(episode_ends: np.ndarray | None, num_frames: int) -> list[tuple[int, int]]:
+    if episode_ends is None or not episode_ends.size:
+        return [(0, num_frames)]
+    starts = np.concatenate([[0], episode_ends[:-1]])
+    return [(int(s), int(e)) for s, e in zip(starts, episode_ends) if 0 <= s < e <= num_frames]
+
+
+def _sampled_episode_bounds(episode_ends: np.ndarray | None, num_frames: int) -> list[tuple[int, int]]:
+    bounds = _episode_bounds(episode_ends, num_frames)
+    if len(bounds) > ACTION_SHIFT_MAX_EPISODES:
+        picks = np.linspace(0, len(bounds) - 1, ACTION_SHIFT_MAX_EPISODES).round().astype(int)
+        bounds = [bounds[i] for i in sorted(set(picks))]
+    return bounds
+
+
+def _delta_score(state: np.ndarray, action: np.ndarray) -> float | None:
+    """``RMS(action - state) / RMS(action)``; ``None`` when the state is zero throughout."""
+    rows = np.isfinite(state).all(axis=1) & np.isfinite(action).all(axis=1)
+    state, action = state[rows], action[rows]
+    if not state.shape[0] or float(np.sqrt(np.mean(state ** 2))) < 1e-9:
+        return None
+    action_rms = float(np.sqrt(np.mean(action ** 2)))
+    residual_rms = float(np.sqrt(np.mean((action - state) ** 2)))
+    return min(residual_rms / action_rms, 1e6) if action_rms > 0 else 1e6
+
+
+def _shifted_copy_error(state: np.ndarray, action: np.ndarray, max_shift: int) -> tuple[float, int] | None:
+    """Smallest relative RMS residual of ``action[t] - state[t + n]`` over shifts ``n``.
+
+    Returns ``(error, n)``, or ``None`` when the state does not vary in the episode
+    (a constant state cannot tell a copy from a real target).
+    """
+    length = state.shape[0]
+    finite_state = state[np.isfinite(state).all(axis=1)]
+    if length < 2 or finite_state.shape[0] < 2:
+        return None
+    scale = float(np.sqrt(np.mean((finite_state - finite_state.mean(axis=0)) ** 2)))
+    if not np.isfinite(scale) or scale == 0.0:
+        return None
+    best: tuple[float, int] | None = None
+    for shift in range(-max_shift, max_shift + 1):
+        overlap = length - abs(shift)
+        if overlap < max(2, length // 2):
+            continue
+        a = action[:overlap] if shift >= 0 else action[-shift:]
+        s = state[shift:] if shift >= 0 else state[:overlap]
+        diff = a - s
+        diff = diff[np.isfinite(diff).all(axis=1)]
+        if not diff.shape[0]:
+            continue
+        error = float(np.sqrt(np.mean(diff ** 2))) / scale
+        if best is None or error < best[0]:
+            best = (error, shift)
+    return best
+
+
+def _check_action_values(
+    data: Any,
+    state_action: dict[str, Any],
+    episode_ends: np.ndarray | None,
+    report: DatasetReport,
+) -> None:
+    """Check action dtype and finiteness, and reject actions that are shifted copies of the state.
+
+    Results are stored on each pair so they are exported to dict.json.
+    """
+    for pair in state_action["pairs"]:
+        sk, ak = pair["state"], pair["action"]
+        if pair["state_shape"] != pair["action_shape"]:
+            continue
+        action = np.asarray(data[ak][:])
+        if action.dtype.kind != "f":
+            report.add(
+                f"state_action_dtype::{ak}", FAIL,
+                f"'{ak}' dtype {action.dtype} is not floating point",
+            )
+            action = action.astype(np.float64)
+        else:
+            action = action.astype(np.float64, copy=False)
+        nonfinite = int(np.size(action) - np.count_nonzero(np.isfinite(action)))
+        pair["nonfinite_count"] = nonfinite
+        if nonfinite:
+            report.add(
+                f"state_action_nonfinite::{ak}", FAIL,
+                f"'{ak}' contains {nonfinite} NaN/Inf value(s)",
+            )
+        state = np.asarray(data[sk][:]).astype(np.float64, copy=False)
+        state = state.reshape(state.shape[0], -1)
+        action = action.reshape(action.shape[0], -1)
+        bounds = _sampled_episode_bounds(episode_ends, state.shape[0])
+        pair["state_delta_check"] = _check_action_delta(sk, ak, state, action, bounds, report)
+        results = [_shifted_copy_error(state[s:e], action[s:e], MAX_ACTION_SHIFT) for s, e in bounds]
+        judged = [r for r in results if r is not None]
+        matched = [r for r in judged if r[0] < ACTION_SHIFT_RTOL]
+        check: dict[str, Any] = {
+            "max_shift": MAX_ACTION_SHIFT,
+            "rtol": ACTION_SHIFT_RTOL,
+            "episodes_checked": len(judged),
+            "episodes_constant": len(results) - len(judged),
+            "episodes_shifted": len(matched),
+        }
+        if judged:
+            check["median_relative_error"] = float(np.median([r[0] for r in judged]))
+        if not judged:
+            check["status"] = "undetermined"
+            report.add(
+                f"state_action_shift::{ak}", WARN,
+                f"'{sk}' is constant in every checked episode; cannot tell whether '{ak}' is a shifted copy",
+            )
+        elif 2 * len(matched) >= len(judged):
+            shifts = [r[1] for r in matched]
+            check["status"] = "shifted"
+            check["shift_frames"] = max(set(shifts), key=shifts.count)
+            report.add(
+                f"state_action_shift::{ak}", FAIL,
+                f"'{ak}' equals '{sk}' shifted by {check['shift_frames']} frame(s) in "
+                f"{len(matched)}/{len(judged)} episode(s); it is not a controller target and must be removed",
+                shift_check=dict(check),
+            )
+        elif matched:
+            check["status"] = "partially_shifted"
+            report.add(
+                f"state_action_shift::{ak}", WARN,
+                f"'{ak}' equals a shifted '{sk}' in {len(matched)}/{len(judged)} episode(s); check those episodes",
+                shift_check=dict(check),
+            )
+        else:
+            check["status"] = "independent"
+            report.add(
+                f"state_action_shift::{ak}", PASS,
+                f"'{ak}' is not a shifted copy of '{sk}'",
+            )
+        pair["state_shift_check"] = check
+
+
+def _check_action_delta(
+    sk: str, ak: str, state: np.ndarray, action: np.ndarray,
+    bounds: list[tuple[int, int]], report: DatasetReport,
+) -> dict[str, Any]:
+    """Reject actions stored as deltas instead of absolute targets."""
+    scores = [_delta_score(state[s:e], action[s:e]) for s, e in bounds]
+    judged = [x for x in scores if x is not None]
+    deltas = [x for x in judged if x > ACTION_DELTA_SCORE]
+    check: dict[str, Any] = {
+        "threshold": ACTION_DELTA_SCORE,
+        "episodes_checked": len(judged),
+        "episodes_zero_state": len(scores) - len(judged),
+        "episodes_delta": len(deltas),
+    }
+    if judged:
+        check["median_score"] = float(np.median(judged))
+    if not judged:
+        check["status"] = "undetermined"
+        report.add(
+            f"state_action_delta::{ak}", WARN,
+            f"'{sk}' is zero in every checked episode; cannot tell whether '{ak}' is absolute or a delta",
+        )
+    elif 2 * len(deltas) >= len(judged):
+        check["status"] = "delta"
+        report.add(
+            f"state_action_delta::{ak}", FAIL,
+            f"'{ak}' is near zero rather than near '{sk}' in {len(deltas)}/{len(judged)} episode(s); "
+            "it looks like a delta, but actions must be absolute targets",
+            delta_check=dict(check),
+        )
+    elif deltas:
+        check["status"] = "partially_delta"
+        report.add(
+            f"state_action_delta::{ak}", WARN,
+            f"'{ak}' looks like a delta in {len(deltas)}/{len(judged)} episode(s); check those episodes",
+            delta_check=dict(check),
+        )
+    else:
+        check["status"] = "absolute"
+        report.add(f"state_action_delta::{ak}", PASS, f"'{ak}' is an absolute target")
+    return check
+
+
+def _check_state_origin(
+    data: Any,
+    state_action: dict[str, Any],
+    episode_ends: np.ndarray | None,
+    report: DatasetReport,
+) -> None:
+    """Warn when wrist poses or arm joints are re-zeroed at the start of every episode."""
+    origin: dict[str, Any] = {}
+    state_keys = [p["state"] for p in state_action["pairs"]] + list(state_action["state_only"])
+    for sk in sorted(k for k in state_keys if STATE_ORIGIN_KEY_RE.match(k)):
+        state = np.asarray(data[sk][:]).astype(np.float64, copy=False)
+        state = state.reshape(state.shape[0], -1)
+        bounds = _sampled_episode_bounds(episode_ends, state.shape[0])
+        zero_start = sum(bool(np.all(np.abs(state[s]) < 1e-9)) for s, _ in bounds)
+        relative = len(bounds) >= 2 and zero_start == len(bounds)
+        origin[sk] = {
+            "episodes_checked": len(bounds),
+            "episodes_zero_start": zero_start,
+            "status": "relative_to_start" if relative else "absolute",
+        }
+        if relative:
+            report.add(
+                f"state_origin::{sk}", WARN,
+                f"'{sk}' is exactly zero at the first frame of every episode; "
+                "state must be absolute, not relative to the episode start",
+            )
+    state_action["state_origin"] = origin
+
+
 def _instruction_samples(data: Any, data_keys: list[str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k in ("sub_task_instruction", "high_level_task_instruction"):
@@ -940,6 +1258,12 @@ def build_renderable_metadata(
 
     # Human-curated sensor split / type take precedence when merging.
     type_final = keep_or("type", dtype)
+
+    # Human labels are kept; pid_action_involved always follows the zarr data.
+    has_action = any((s.get("state_action") or {}).get("has_action") for s in valid)
+    labels = [str(v) for v in (existing.get("label") or []) if str(v) != PID_ACTION_LABEL]
+    if has_action:
+        labels.append(PID_ACTION_LABEL)
     sensor_image = keep_or("sensor_image", img)
     sensor_array = keep_or("sensor_array", arr)
     sensor_state = keep_or("sensor_state", st)
@@ -956,7 +1280,7 @@ def build_renderable_metadata(
         "task": task,
         "trajectory": trajectory,
         "frame": frame,
-        "label": keep_or("label", []),
+        "label": labels,
         "contact": keep_or("contact", []),
         "reference": keep_or("reference", {"paper": "", "website": "", "authors": ""}),
         "code_trigger": keep_or("code_trigger", ""),
@@ -1015,6 +1339,7 @@ def build_renderable_metadata(
         "auto_filled_from_zarr": [
             "task", "trajectory", "frame",
             "type", "sensor_image", "sensor_array", "sensor_state",
+            f"label ({PID_ACTION_LABEL})",
         ],
         "derived_counts": {"task": task, "trajectory": trajectory, "frame": frame},
         "needs_review": needs_review,

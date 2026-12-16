@@ -34,7 +34,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 RULES_CN = {
     "01": "image / RGB dtype 与 shape",
     "02": "state / matrix 双向类型、shape 与触觉成员",
@@ -53,6 +53,7 @@ RULES_CN = {
     "12": "传感器名称和图片对应",
     "13": "supplementary 说明结构与维度",
     "14": "ego 相机字段",
+    "15": "state / action 配对与 pid_action_involved 标签",
 }
 RULES = {
     "01": "Image / RGB dtype and shape",
@@ -72,19 +73,24 @@ RULES = {
     "12": "Sensor names and image correspondence",
     "13": "Supplementary note structure and dimensions",
     "14": "Ego camera fields",
+    "15": "State / action pairs and pid_action_involved label",
 }
 ORDER = {key: i for i, key in enumerate(RULES)}
 STATUS_ORDER = {"not_applicable": 0, "pass": 1, "unknown": 2, "warning": 3, "fail": 4}
 TACTILE_RE = re.compile(r"^(.+)_tactile_(data|area|sensor|type)_(.+)$")
 STATE_RE = re.compile(r"^(left|right)_(arm_joints|wrist_pose|hand_joints|hand_pose|hand_keypoints)$")
-POSE_RE = re.compile(r"^(left|right)_wrist_pose$|^camera_ego_pose$")
+POSE_RE = re.compile(r"^(left|right)_wrist_pose(?:_action)?$|^camera_ego_pose$")
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 EMAIL_RE = re.compile(r"^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$")
 UINT8 = {"uint8", "u1", "|u1", "<u1", ">u1", "=u1"}
+FLOAT_DTYPE_RE = re.compile(r"^(?:float(?:16|32|64)|[<>=|]?f[248])$")
 IMAGE_DTYPE_GUIDANCE_CN = "image 数据不是 uint8：浮点等数值场请将 type 改为 matrix；如果确为 image，请将数据 dtype 改为 uint8"
 IMAGE_DTYPE_GUIDANCE = "Image data is not uint8: use type=matrix for floating-point or other numeric fields; if it is truly an image, use dtype=uint8"
 TYPES = {"state", "binary", "image", "matrix"}
-LABELS = {"ego", "umi", "with-supp"}
+PID_ACTION_LABEL = "pid_action_involved"
+LABELS = {"ego", "umi", "with-supp", PID_ACTION_LABEL}
+# State keys whose action counterpart is the same name plus "_action".
+ACTION_STATE_RE = re.compile(r"^(?:(?:left|right)_(?:wrist_pose|hand_joints|arm_joints)|supplementary_joints)$")
 FIELDS = ("name", "url", "version", "description", "type", "sensor_image", "sensor_array",
           "sensor_state", "task", "trajectory", "frame", "label", "contact", "reference", "code_trigger")
 ASPECTS = ("sync", "contact_consistency", "signal_health", "instruction_consistency")
@@ -171,6 +177,16 @@ def action_keys(table: dict) -> list[str]:
             if re.search(r"joint|(?:^|_)action(?:s|_|$)|(?:^|_)pose(?:_|$)|hand_fingertip_positions", lower):
                 result.append(key)
     return result
+
+
+def state_action_pairs(table: dict) -> dict:
+    """Classify motion keys into state/action pairs, state-only, and action-only."""
+    states = sorted(k for k in table if ACTION_STATE_RE.match(k))
+    actions = sorted(k for k in table if k.endswith("_action") and ACTION_STATE_RE.match(k[:-len("_action")]))
+    return {"paired": [k for k in states if k + "_action" in table],
+            "state_only": [k for k in states if k + "_action" not in table],
+            "action_only": [k for k in actions if k[:-len("_action")] not in table],
+            "actions": actions}
 
 
 @dataclass
@@ -600,7 +616,7 @@ def validate_metadata(folder: Path, meta: dict, c: Collector):
             c.add("10", "fail", "count_type", 'Metadata counts must be positive integers', key=key, source="metadata.json", evidence=value)
     labels = set(strings(meta.get("label")))
     if labels - LABELS:
-        c.add("10", "fail", "labels", 'Labels other than ego/umi/with-supp are present', source="metadata.json", evidence=sorted(labels - LABELS))
+        c.add("10", "fail", "labels", 'Labels other than ego/umi/with-supp/pid_action_involved are present', source="metadata.json", evidence=sorted(labels - LABELS))
     for path, value in walk_strings(meta):
         if CJK_RE.search(value) or CJK_RE.search(path):
             c.add("10", "fail", "metadata_chinese", 'Metadata contains Chinese text', key=path, source="metadata.json", evidence=value[:200])
@@ -662,7 +678,7 @@ def check_arrays(folder: Path, meta: dict, dict_obj: Any, c: Collector) -> dict:
     metrics = {"tables": 0, "named_tables": 0, "flat_schema": False, "frames": 0, "episodes": 0,
                "missing_episode_ends": 0, "sensors": set(), "sensor_types": defaultdict(set),
                "supplementary_shapes": defaultdict(set), "compression": Counter(), "no_actions": 0,
-               "ego_rgb_missing": 0, "ego_pose_missing": 0}
+               "ego_rgb_missing": 0, "ego_pose_missing": 0, "state_action": {}}
     embodiment_type = meta.get("type")
     for table_path, table in iter_tables(dict_obj):
         metrics["tables"] += 1
@@ -696,6 +712,44 @@ def check_arrays(folder: Path, meta: dict, dict_obj: Any, c: Collector) -> dict:
         if not acts:
             metrics["no_actions"] += 1
             c.add("03", "fail", "no_actions", 'Joint/pose/hand action information is missing', example=example)
+        pairs = state_action_pairs(table)
+        metrics["state_action"][example] = pairs
+        if pairs["paired"] or pairs["state_only"] or pairs["actions"]:
+            c.applicable.add("15")
+        for key in pairs["paired"]:
+            action_key = key + "_action"
+            info = table[action_key]
+            state, action = table[key]["shape"], info["shape"]
+            if state != action:
+                c.add("15", "fail", "action_shape", 'An action key must have the same shape as its state key', key=action_key, example=example,
+                      evidence={"state_shape": state, "action_shape": action}, signature=[state, action])
+            if not FLOAT_DTYPE_RE.match(str(info.get("dtype", ""))):
+                c.add("15", "fail", "action_dtype", 'Action data must be floating point', key=action_key, example=example, evidence=info.get("dtype"))
+            if info.get("nonfinite_count"):
+                c.add("15", "fail", "action_nonfinite", 'Action data contains NaN or Inf values', key=action_key, example=example, evidence=info["nonfinite_count"])
+            shift = info.get("state_shift_check")
+            if not isinstance(shift, dict):
+                c.add("15", "unknown", "action_shift_unchecked", 'The shifted-state test result is missing from dict.json', key=action_key, example=example)
+            elif shift.get("status") == "shifted":
+                c.add("15", "fail", "action_is_shifted_state", 'The action equals its state shifted in time and must be removed', key=action_key, example=example,
+                      evidence={k: shift.get(k) for k in ("shift_frames", "episodes_shifted", "episodes_checked")})
+            elif shift.get("status") == "partially_shifted":
+                c.add("15", "warning", "action_partially_shifted", 'The action equals its shifted state in some episodes', key=action_key, example=example,
+                      evidence={k: shift.get(k) for k in ("episodes_shifted", "episodes_checked")})
+            delta = info.get("state_delta_check")
+            if isinstance(delta, dict) and delta.get("status") == "delta":
+                c.add("15", "fail", "action_is_delta", 'The action is a delta, not an absolute target', key=action_key, example=example,
+                      evidence={k: delta.get(k) for k in ("median_score", "episodes_delta", "episodes_checked")})
+            elif isinstance(delta, dict) and delta.get("status") == "partially_delta":
+                c.add("15", "warning", "action_partially_delta", 'The action looks like a delta in some episodes', key=action_key, example=example,
+                      evidence={k: delta.get(k) for k in ("episodes_delta", "episodes_checked")})
+        for key in pairs["paired"] + pairs["state_only"]:
+            origin = table[key].get("state_origin_check")
+            if isinstance(origin, dict) and origin.get("status") == "relative_to_start":
+                c.add("15", "warning", "state_relative_to_start", 'The state is zero at the start of every episode', key=key, example=example,
+                      evidence={k: origin.get(k) for k in ("episodes_zero_start", "episodes_checked")})
+        for key in pairs["action_only"]:
+            c.add("15", "warning", "action_without_state", 'An action key exists without its state key', key=key, example=example)
         if "sub_task_instruction" not in table:
             c.add("09", "fail", "instruction_missing", 'Sub_task_instruction is missing', example=example)
         else:
@@ -859,7 +913,7 @@ def check_arrays(folder: Path, meta: dict, dict_obj: Any, c: Collector) -> dict:
                 if member in members and members[member][1]["shape"] != [T]:
                     c.add("02", "fail", "tactile_string_shape", 'Sensor/type must be a (T,) string array', key=members[member][0], example=example, evidence=members[member][1]["shape"])
     if not metrics["tables"]:
-        for rule in ("01", "02", "03", "05", "09", "12", "13", "14"):
+        for rule in ("01", "02", "03", "05", "09", "12", "13", "14", "15"):
             c.add(rule, "unknown", "no_tables", 'No data tables could be parsed from dict')
     if metrics["tables"] and not metrics["flat_schema"]:
         if metrics["frames"] != meta.get("frame"):
@@ -926,6 +980,29 @@ def check_supplementary(folder: Path, metrics: dict, labels: set[str], c: Collec
                 c.add("13", "fail", "note_placeholder", 'A supplementary note still contains template placeholders', key=key, source=note.name)
     if joint_dimensions - described_dimensions:
         c.add("13", "fail", "unexplained_joint_dimensions", 'Some supplementary joint dimensions have no description', evidence=sorted(joint_dimensions - described_dimensions))
+
+
+def summarize_state_action(metrics: dict) -> dict:
+    """Dataset-level view of which state keys have actions, for the report."""
+    tables = metrics.get("state_action") or {}
+    count = len(tables)
+    state_only, paired, actions = Counter(), Counter(), set()
+    for pairs in tables.values():
+        state_only.update(pairs["state_only"])
+        paired.update(pairs["paired"])
+        actions.update(pairs["actions"])
+    return {"tables": count, "has_action": bool(actions), "action_keys": sorted(actions),
+            "state_with_action": sorted(paired),
+            "state_only": [{"key": k, "tables": state_only[k], "of": count} for k in sorted(state_only)]}
+
+
+def check_action_label(summary: dict, labels: set[str], c: Collector):
+    if not summary.get("tables"):
+        return
+    if summary["has_action"] and PID_ACTION_LABEL not in labels:
+        c.add("15", "fail", "action_without_label", 'Action data exists without the pid_action_involved label', source="metadata.json", evidence=summary["action_keys"])
+    elif not summary["has_action"] and PID_ACTION_LABEL in labels:
+        c.add("15", "fail", "label_without_action", 'The pid_action_involved label exists but no *_action keys were exported', source="metadata.json")
 
 
 def check_existing_qc(folder: Path, c: Collector) -> dict:
@@ -1190,6 +1267,7 @@ def review_dataset(folder: Path, options: Options, client: RemoteClient) -> dict
     assets = {}
     qc = {}
     remote = []
+    state_action = {}
     if metadata_loaded:
         validate_metadata(folder, meta, c)
         labels = set(strings(meta.get("label")))
@@ -1199,7 +1277,7 @@ def review_dataset(folder: Path, options: Options, client: RemoteClient) -> dict
             metrics = check_arrays(folder, meta, dict_obj, c)
             sources["oxt_check_output/dict.json"]["sha256"] = hash_file(dict_path)
         except Exception as error:
-            for rule in ("01", "02", "03", "05", "09", "12", "13", "14"):
+            for rule in ("01", "02", "03", "05", "09", "12", "13", "14", "15"):
                 c.add(rule, "unknown", "dict_unavailable", 'Dict.json is unavailable or cannot be parsed', source="oxt_check_output/dict.json", evidence=f"{type(error).__name__}: {error}")
             c.add("11", "fail", "dict_missing_or_invalid", 'Dict.json is missing or unreadable', source="oxt_check_output/dict.json")
         assets = check_assets(folder, meta, labels, metrics.get("sensors", set()), c)
@@ -1207,6 +1285,8 @@ def review_dataset(folder: Path, options: Options, client: RemoteClient) -> dict
         if metrics.get("tables") and declared != metrics["sensors"]:
             c.add("12", "fail", "sensor_names", 'Sensor names differ between metadata and dict', evidence={"metadata_only": sorted(declared - metrics["sensors"]), "dict_only": sorted(metrics["sensors"] - declared)})
         check_supplementary(folder, metrics, labels, c)
+        state_action = summarize_state_action(metrics)
+        check_action_label(state_action, labels, c)
         qc = check_existing_qc(folder, c)
         if "ego" in labels and metrics.get("tables"):
             c.applicable.add("14")
@@ -1230,7 +1310,7 @@ def review_dataset(folder: Path, options: Options, client: RemoteClient) -> dict
               "overall_status": status, "submission_ready": status == "pass", "rules": summaries,
               "findings": sorted(c.findings, key=lambda f: (ORDER[f["rule"]], -STATUS_ORDER[f["status"]], f["code"], f["key"])),
               "finding_status_counts": dict(Counter(f["status"] for f in c.findings)),
-              "local_metrics": metrics, "assets": assets, "existing_qc": qc, "remote_repositories": remote, "inputs": sources,
+              "state_action": state_action, "local_metrics": metrics, "assets": assets, "existing_qc": qc, "remote_repositories": remote, "inputs": sources,
               "execution": {"offline": options.offline, "timeout": options.timeout, "repo_budget": options.repo_budget,
                             "max_pages": options.max_pages, "archive_samples": options.archive_samples},
               "review_scope": "machine_only",
@@ -1312,7 +1392,14 @@ FAIL_TEXT_CN = {
     "count_type": "metadata 统计字段不是正整数",
     "frame_count": "metadata.frame 与导出帧数不一致",
     "trajectory_count": "metadata.trajectory 与轨迹数不一致",
-    "labels": "含 ego/umi/with-supp 以外的标签",
+    "labels": "含 ego/umi/with-supp/pid_action_involved 以外的标签",
+    "action_shape": "action key 与对应 state key 的 shape 不一致",
+    "action_dtype": "action 数据必须是浮点类型",
+    "action_nonfinite": "action 数据含 NaN 或 Inf",
+    "action_is_shifted_state": "action 只是把 state 平移了若干帧，不是真实的控制目标，请删除该 action",
+    "action_is_delta": "action 存的是增量（delta），请改为绝对目标值，与 state 同一坐标系",
+    "action_without_label": "有 action 数据但没有 pid_action_involved 标签",
+    "label_without_action": "有 pid_action_involved 标签但没有导出任何 *_action key",
     "metadata_chinese": "metadata 含中文",
     "contact_email": "contact 不是纯邮箱",
     "reference_type": "reference 不是对象",
@@ -1405,7 +1492,14 @@ FAIL_TEXT = {
     "count_type": "Metadata counts must be positive integers",
     "frame_count": "The metadata.frame value does not match the exported frame count",
     "trajectory_count": "The metadata.trajectory value does not match the episode count",
-    "labels": "Labels other than ego/umi/with-supp are present",
+    "labels": "Labels other than ego/umi/with-supp/pid_action_involved are present",
+    "action_shape": "An action key must have the same shape as its state key",
+    "action_dtype": "Action data must be floating point",
+    "action_nonfinite": "Action data contains NaN or Inf values",
+    "action_is_shifted_state": "The action is only its state shifted by some frames, not a real controller target; remove this action",
+    "action_is_delta": "The action is stored as a delta; store absolute targets in the same frame as the state",
+    "action_without_label": "Action data exists without the pid_action_involved label",
+    "label_without_action": "The pid_action_involved label exists but no *_action keys were exported",
     "metadata_chinese": "Metadata contains Chinese text",
     "contact_email": "Contact must contain email addresses only",
     "reference_type": "Reference must be an object",
@@ -1496,6 +1590,15 @@ OTHER_MESSAGES = {
     "dict_unavailable": ("The dict.json file is unavailable or cannot be parsed", "dict.json 不可用或无法解析"),
     "ego_fields": ("The ego label is present but camera_ego_rgb/pose is missing", "有 ego 标签，但缺少 camera_ego_rgb/pose"),
     "input_changed": ("An input file changed during the check", "检查期间输入文件发生改变"),
+    "action_without_state": ("An action key exists without its state key", "有 action key 但缺少对应的 state key"),
+    "action_shift_unchecked": ("dict.json has no shifted-state test result; regenerate it with the current precheck_metadata.py",
+                               "dict.json 没有 action 平移检测结果，请用最新的 precheck_metadata.py 重新生成"),
+    "action_partially_shifted": ("The action equals its state shifted in time in some episodes; check those episodes",
+                                 "部分轨迹里 action 等于平移后的 state，请检查这些轨迹"),
+    "action_partially_delta": ("The action looks like a delta in some episodes; check those episodes",
+                               "部分轨迹里 action 像是增量（delta），请检查这些轨迹"),
+    "state_relative_to_start": ("The state is zero at the first frame of every episode; state must be absolute, not relative to the episode start",
+                                "每条轨迹第一帧的 state 都是 0，state 应为绝对值，不能以轨迹起点为原点"),
 }
 MESSAGES_EN = {**FAIL_TEXT, **{code: text[0] for code, text in OTHER_MESSAGES.items()}}
 MESSAGES_CN = {**FAIL_TEXT_CN, **{code: text[1] for code, text in OTHER_MESSAGES.items()}}
@@ -1563,7 +1666,8 @@ KEYED_FAIL_CODES = {
     "joint_idx_missing", "joint_idx_shape", "static_idx_shape", "idx_dtype",
     "idx_range", "idx_duplicate", "constant_changed", "gripper_area",
     "standard_pose_shape", "unfilled", "field_type", "count_type",
-    "review_missing_label", "review_forbidden_label",
+    "review_missing_label", "review_forbidden_label", "action_shape",
+    "action_dtype", "action_nonfinite", "action_is_shifted_state", "action_is_delta",
 }
 
 
@@ -1668,6 +1772,8 @@ REPORT_LABELS = {
            "no_issues": "No machine check findings were recorded.", "field": "Field", "source": "Source", "count": "Occurrences",
            "evidence": "Samples and evidence", "remote": "Remote checks", "no_remote": "No remote access records are available.",
            "url": "URL", "endpoint": "Endpoint", "pinned": "Pinned revision", "access": "Access and coverage records",
+           "sa_only": "The following keys have state data only (no *_action key). Add the action if the raw data has it; otherwise tell your contact person, no resubmission needed",
+           "sa_tables": "tables", "notes": "Notes (no change required)",
            "limits": "Check limits", "json": "Complete JSON report", "other": "Chinese Markdown report", "missing": "Not provided",
            "unresolved": "Unresolved", "unreachable": "Unreachable", "unverified": "Unverified"},
     "cn": {"title": "{dataset_name}数据终审结果", "changes": "需要修改的地方",
@@ -1676,9 +1782,23 @@ REPORT_LABELS = {
            "no_issues": "没有机器检查问题记录。", "field": "字段", "source": "来源", "count": "出现次数",
            "evidence": "样本与证据", "remote": "远端检查", "no_remote": "没有远端读取记录。",
            "url": "入口", "endpoint": "读取端点", "pinned": "固定版本", "access": "访问与覆盖记录",
+           "sa_only": "以下 key 只有 state，没有 action（缺少 *_action）。原始数据有 action 的请补交；没有的请告知联系人，无需重新提交",
+           "sa_tables": "个数据表", "notes": "提示（无需修改）",
            "limits": "检查边界", "json": "完整 JSON 报告", "other": "英文 Markdown 报告", "missing": "未提供",
            "unresolved": "无法确认", "unreachable": "未能访问", "unverified": "未确认"},
 }
+
+
+def state_only_point(report: dict, language: str = "en", markup: bool = True) -> str | None:
+    """One sentence listing state keys without a *_action counterpart, or None."""
+    entries = (report.get("state_action") or {}).get("state_only") or []
+    if not entries:
+        return None
+    label = REPORT_LABELS[language]
+    quote = "`" if markup else ""
+    items = [f"{quote}{source_text(e['key'], language)}{quote}" + (f" ({e['tables']}/{e['of']} {label['sa_tables']})" if e["tables"] != e["of"] else "")
+             for e in entries]
+    return f"{label['sa_only']}: " + ", ".join(items) + ("。" if language == "cn" else ".")
 
 
 def report_markdown(report: dict, language: str = "en") -> str:
@@ -1694,9 +1814,11 @@ def report_markdown(report: dict, language: str = "en") -> str:
         dataset_name = re.sub(r"^OXT_Submission_", "", str(report.get("dataset") or label["missing"]), flags=re.I)
     lines = ["# " + label["title"].format(dataset_name=esc(dataset_name)), "", "## " + label["changes"], ""]
     lines += [f"{i}. {html.escape(text)}" for i, text in enumerate(points, 1)] if points else [label["no_fail"]]
+    if state_only := state_only_point(report, language):
+        lines += ["", "## " + label["notes"], "", "- " + state_only]
     lines += ["", "---", "", "## " + label["details"], "",
               f"{label['dataset']}: {esc(report.get('dataset', label['missing']))}; {label['name']}: {esc(', '.join(report.get('repository_names', [])) or label['missing'])}; {label['status']}: **{esc(report.get('overall_status', 'unknown'))}**{period}", "",
-              f"{label['when']}: {esc(report.get('generated_at', label['missing']))}{period}", "",
+              f"{label['when']}: {esc(report.get('generated_at', label['missing']))}; precheck_final {esc(report.get('version', label['missing']))}{period}", "",
               "## " + label["scope"], ""]
     for row in report.get("rules", []):
         title = titles.get(row["rule"], row["title"])
@@ -1757,6 +1879,8 @@ def report_html(report: dict) -> str:
     esc = lambda value: html.escape(source_text(value))
     points = failure_points(report)
     overview = "<ol class='fail-list'>" + "".join(f"<li>{esc(text)}</li>" for text in points) + "</ol>" if points else "<p>No fail findings.</p>"
+    if state_only := state_only_point(report, markup=False):
+        overview += f"<h2>{esc(REPORT_LABELS['en']['notes'])}</h2><p>{esc(state_only)}</p>"
     rows = "".join(f"<tr><td>{esc(r['rule'])}</td><td>{esc(r['title'])}</td><td class='{esc(r['status'])}'>{esc(r['status'])}</td><td>{r['finding_groups']}</td></tr>" for r in report["rules"])
     sections = []
     for item in report["findings"]:
@@ -1783,21 +1907,23 @@ def save_summary(root: Path, reports: list[dict]):
     rows = [{"dataset": r["dataset"], "repository_names": r.get("repository_names", []), "status": r["overall_status"],
              "finding_status_counts": r["finding_status_counts"], "report": r["dataset"] + "/precheck_final_report.html",
              "rules": {v["rule"]: v["status"] for v in r["rules"]},
+             "state_only_keys": [e["key"] for e in (r.get("state_action") or {}).get("state_only", [])],
              "failure_points": r["failure_points"]} for r in reports]
     summary = {"tool": "precheck_final", "version": VERSION, "generated_at": timestamp(), "input_root": str(root),
                "dataset_count": len(rows), "status_counts": dict(Counter(r["status"] for r in rows)),
                "review_scope": "machine_only", "datasets": rows}
     atomic_write(root / "precheck_final_summary.json", json.dumps(summary, ensure_ascii=True, indent=2) + "\n")
     markdown = ["# OXT machine check summary", "", f"{len(rows)} submissions: {summary['status_counts']}", ""]
-    for row in rows:
+    notes_by_row = [state_only_point(report, markup=False) or "" for report in reports]
+    for row, note in zip(rows, notes_by_row):
         brief = " ".join(f"{i}. {text}" for i, text in enumerate(row["failure_points"], 1)) or "No fail findings."
-        markdown.append(f"- [{source_text(row['dataset'])}](<{row['report']}>): {html.escape(brief)}")
+        markdown.append(f"- [{source_text(row['dataset'])}](<{row['report']}>): {html.escape(brief)}" + (f" Note: {html.escape(note)}" if note else ""))
     atomic_write(root / "precheck_final_summary.md", "\n".join(markdown) + "\n")
     table_rows = []
-    for row in rows:
+    for row, note in zip(rows, notes_by_row):
         brief = "<ol class='fail-list'>" + "".join(f"<li>{html.escape(text)}</li>" for text in row["failure_points"]) + "</ol>" if row["failure_points"] else "No fail findings."
-        table_rows.append(f"<tr class='dataset-row'><td><a href='{html.escape(row['report'], quote=True)}'>{html.escape(source_text(row['dataset']))}</a></td><td class='{row['status']}'>{row['status']}</td><td>{brief}</td></tr>")
-    page = f"<!doctype html><html lang='en'><meta charset='utf-8'><title>OXT final batch</title><style>{STYLE}</style><h1>OXT machine check summary</h1><p>{len(rows)} submissions · {html.escape(str(summary['status_counts']))}</p><input id='q' placeholder='Search datasets or findings'><table><thead><tr><th>Dataset / report</th><th>Status</th><th>Fail findings</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table><script>document.getElementById('q').oninput=function(){{let q=this.value.toLowerCase();document.querySelectorAll('.dataset-row').forEach(e=>e.hidden=!e.textContent.toLowerCase().includes(q))}}</script></html>"
+        table_rows.append(f"<tr class='dataset-row'><td><a href='{html.escape(row['report'], quote=True)}'>{html.escape(source_text(row['dataset']))}</a></td><td class='{row['status']}'>{row['status']}</td><td>{brief}</td><td>{html.escape(note)}</td></tr>")
+    page = f"<!doctype html><html lang='en'><meta charset='utf-8'><title>OXT final batch</title><style>{STYLE}</style><h1>OXT machine check summary</h1><p>{len(rows)} submissions · {html.escape(str(summary['status_counts']))}</p><input id='q' placeholder='Search datasets or findings'><table><thead><tr><th>Dataset / report</th><th>Status</th><th>Required changes</th><th>Notes</th></tr></thead><tbody>{''.join(table_rows)}</tbody></table><script>document.getElementById('q').oninput=function(){{let q=this.value.toLowerCase();document.querySelectorAll('.dataset-row').forEach(e=>e.hidden=!e.textContent.toLowerCase().includes(q))}}</script></html>"
     atomic_write(root / "precheck_final_summary.html", page)
     return summary
 

@@ -268,7 +268,7 @@ def test_batch_writes_reports_for_bad_input_and_does_not_modify_sources(tmp_path
     assert final.main([str(tmp_path), "--batch", "--offline", "--workers", "2"]) == 1
     for target in (folder, bad):
         report = json.loads((target / "precheck_final_report.json").read_text(encoding="utf-8"))
-        assert len(report["rules"]) == 17
+        assert len(report["rules"]) == len(final.RULES)
         assert (target / "precheck_final_report.html").exists()
         assert (target / "precheck_final_report.md").exists()
         assert report["review_scope"] == "machine_only"
@@ -517,3 +517,101 @@ def test_repository_suffix_and_internal_name_consistency(repo, directory, suffix
     final.check_remote(meta, final.Options(archive_samples=0), Client(), c)
     assert ("repo_suffix" in codes(c)) == suffix_fail
     assert ("dataset_dir_missing" in codes(c)) == directory_fail
+
+
+def test_action_pairs_label_and_state_only_report(tmp_path):
+    t = table()
+    t["right_wrist_pose"] = info([3, 6])
+    t["right_hand_joints_action"] = info([3, 1])
+    c = final.Collector()
+    metrics = final.check_arrays(tmp_path, metadata(), {"one.zarr": t}, c)
+    summary = final.summarize_state_action(metrics)
+    assert summary["has_action"] and summary["action_keys"] == ["right_hand_joints_action"]
+    assert [e["key"] for e in summary["state_only"]] == ["right_wrist_pose"]
+    final.check_action_label(summary, set(), c)
+    assert "action_without_label" in codes(c)
+    c = final.Collector()
+    final.check_action_label(summary, {final.PID_ACTION_LABEL}, c)
+    assert not c.findings
+    report = {"state_action": summary, "rules": [], "findings": [], "failure_points": []}
+    changes, notes = final.report_markdown(report, "cn").split("## 需要修改的地方\n\n", 1)[1].split("---", 1)[0].split("## 提示（无需修改）")
+    assert changes.strip() == "未发现 fail。"
+    assert notes.strip().startswith("- 以下 key 只有 state，没有 action（缺少 *_action）")
+    assert notes.strip().endswith(": `right_wrist_pose`。")
+    assert final.state_only_point({"state_action": {"state_only": []}}) is None
+
+
+def action_table(shift=None, dtype="float32", nonfinite=0):
+    t = table()
+    t["right_hand_joints_action"] = info([3, 1], dtype)
+    if nonfinite:
+        t["right_hand_joints_action"]["nonfinite_count"] = nonfinite
+    if shift is not None:
+        t["right_hand_joints_action"]["state_shift_check"] = shift
+    return t
+
+
+@pytest.mark.parametrize("shift, dtype, nonfinite, expected, absent", [
+    ({"status": "independent"}, "float32", 0, set(), {"action_shift_unchecked", "action_is_shifted_state", "action_dtype"}),
+    ({"status": "shifted", "shift_frames": 1, "episodes_shifted": 5, "episodes_checked": 5}, "float32", 0, {"action_is_shifted_state"}, set()),
+    ({"status": "partially_shifted", "episodes_shifted": 1, "episodes_checked": 5}, "float32", 0, {"action_partially_shifted"}, {"action_is_shifted_state"}),
+    ({"status": "undetermined"}, "float32", 0, set(), {"action_is_shifted_state", "action_shift_unchecked"}),
+    (None, "float32", 0, {"action_shift_unchecked"}, set()),
+    ({"status": "independent"}, "int64", 0, {"action_dtype"}, set()),
+    ({"status": "independent"}, "<f8", 2, {"action_nonfinite"}, {"action_dtype"}),
+])
+def test_action_value_findings(tmp_path, shift, dtype, nonfinite, expected, absent):
+    c = final.Collector()
+    final.check_arrays(tmp_path, metadata(), {"one.zarr": action_table(shift, dtype, nonfinite)}, c)
+    assert expected <= codes(c)
+    assert not absent & codes(c)
+
+
+@pytest.mark.parametrize("status, expected", [
+    ("delta", "action_is_delta"),
+    ("partially_delta", "action_partially_delta"),
+    ("absolute", None),
+    ("undetermined", None),
+])
+def test_action_delta_findings(tmp_path, status, expected):
+    t = action_table({"status": "independent"})
+    t["right_hand_joints_action"]["state_delta_check"] = {"status": status, "median_score": 30.0, "episodes_delta": 3, "episodes_checked": 3}
+    c = final.Collector()
+    final.check_arrays(tmp_path, metadata(), {"one.zarr": t}, c)
+    found = codes(c) & {"action_is_delta", "action_partially_delta"}
+    assert found == ({expected} if expected else set())
+
+
+def test_state_relative_to_start_warns(tmp_path):
+    t = table()
+    t["right_hand_joints"]["state_origin_check"] = {"episodes_checked": 3, "episodes_zero_start": 3, "status": "relative_to_start"}
+    c = final.Collector()
+    final.check_arrays(tmp_path, metadata(), {"one.zarr": t}, c)
+    finding = next(f for f in c.findings if f["code"] == "state_relative_to_start")
+    assert finding["status"] == "warning"
+
+
+def test_shifted_action_is_a_required_change(tmp_path):
+    c = final.Collector()
+    final.check_arrays(tmp_path, metadata(), {"one.zarr": action_table({"status": "shifted", "shift_frames": 2})}, c)
+    finding = next(f for f in c.findings if f["code"] == "action_is_shifted_state")
+    report = {"findings": [{**finding, "examples": []}]}
+    assert final.failure_points(report, "cn") == ["action 只是把 state 平移了若干帧，不是真实的控制目标，请删除该 action（right_hand_joints_action）。"]
+
+
+def test_action_shape_and_label_without_action(tmp_path):
+    t = table()
+    t["right_hand_joints_action"] = info([3, 2])
+    t["right_wrist_pose_action"] = info([3, 7])
+    c = final.Collector()
+    metrics = final.check_arrays(tmp_path, metadata(), {"one.zarr": t}, c)
+    assert {"action_shape", "action_without_state", "standard_pose_shape"}.issubset(codes(c))
+    c = final.Collector()
+    final.check_action_label(final.summarize_state_action({"state_action": {"x": final.state_action_pairs(table())}}),
+                             {final.PID_ACTION_LABEL}, c)
+    assert "label_without_action" in codes(c)
+    meta = metadata()
+    meta["label"] = [final.PID_ACTION_LABEL]
+    c = final.Collector()
+    final.validate_metadata(tmp_path, meta, c)
+    assert "labels" not in codes(c)

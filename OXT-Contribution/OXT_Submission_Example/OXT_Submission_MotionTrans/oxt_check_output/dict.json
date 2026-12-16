@@ -11,6 +11,10 @@
     "shape": [7962, 6],
     "dtype": "float64"
   },
+  "right_hand_joints_action": {
+    "shape": [7962, 6],
+    "dtype": "float64"
+  },
   "right_hand_joints_idx": {
     "shape": [7962, 6],
     "dtype": "int64",
@@ -69,6 +73,10 @@
     "constant_value": "state"
   },
   "right_wrist_pose": {
+    "shape": [7962, 6],
+    "dtype": "float64"
+  },
+  "right_wrist_pose_action": {
     "shape": [7962, 6],
     "dtype": "float64"
   },

@@ -74,7 +74,7 @@ python precheck_metadata.py /path/to/dataset.zarr
  - `precheck_report.json`：metadata检查结果的完整版汇总报告；
  - `precheck_report_result.json`: metadata检查结果的精简结论；
 
-注意，如果您的数据集符合tag的情况，请在最终提交的`metadata.json`的`label`这个key中填入`umi`、`ego`、`with-supp`。推荐检查方式：(1) 打开`dict.json`，人工阅读所有的key和shape，确保没有关键的key遗漏，以及shape没有出错；(2) 打开`precheck_report_result.json`，并基于报告人工检查所有模糊项，并修正错误项。
+注意，如果您的数据集符合tag的情况，请在最终提交的`metadata.json`的`label`这个key中填入`umi`、`ego`、`with-supp`。如果数据中含有 action key（`XX_wrist_pose_action`、`XX_hand_joints_action`、`XX_arm_joints_action`、`supplementary_joints_action`，shape 与对应 state 一致），脚本会自动在`label`中加入`pid_action_involved`，`dict.json`中 state 与 action 条目会通过`action_key`/`state_key`互相标注；只有 state 没有 action 的 key 会在`precheck_report_result.json`的`state_action_coverage`中列出。state 和 action 都必须是绝对值：action 是控制器的目标状态，与 state 同一坐标系，不能存增量（delta），也不能只是把 state 平移几帧；state 不能以每条轨迹的起点为原点。脚本会检查这几点并写入`dict.json`。推荐检查方式：(1) 打开`dict.json`，人工阅读所有的key和shape，确保没有关键的key遗漏，以及shape没有出错；(2) 打开`precheck_report_result.json`，并基于报告人工检查所有模糊项，并修正错误项。
 
 ### 2. 4D 可视化
 

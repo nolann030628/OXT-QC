@@ -72,7 +72,7 @@ All outputs are written to `oxt_check_output/` by default:
 - `precheck_report.json`: the full metadata precheck report
 - `precheck_report_result.json`: the compact metadata precheck conclusion
 
-If your dataset should be tagged, please fill the `label` field in the final `metadata.json` manually, for example with `umi`, `ego`, or `with-supp`.
+If your dataset should be tagged, please fill the `label` field in the final `metadata.json` manually, for example with `umi`, `ego`, or `with-supp`. If the data contains action keys (`XX_wrist_pose_action`, `XX_hand_joints_action`, `XX_arm_joints_action`, `supplementary_joints_action`, with the same shape as the corresponding state), the script adds `pid_action_involved` to `label` automatically, and `dict.json` cross-links state and action entries through `action_key` / `state_key`. State keys without an action are listed under `state_action_coverage` in `precheck_report_result.json`. State and action must both be absolute: an action is the controller's target state in the same frame as the state, not a delta and not the state shifted by a few frames, and the state must not be re-zeroed at the start of each episode. The script checks these and records the results in `dict.json`.
 
 Recommended review method:
 1. Open `dict.json` and manually review all keys and shapes to ensure no critical key is missing and no shape is incorrect.
