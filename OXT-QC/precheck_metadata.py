@@ -978,14 +978,22 @@ def _sampled_episode_bounds(episode_ends: np.ndarray | None, num_frames: int) ->
     return bounds
 
 
-def _delta_score(state: np.ndarray, action: np.ndarray) -> float | None:
-    """``RMS(action - state) / RMS(action)``; ``None`` when the state is zero throughout."""
+def _delta_score(state: np.ndarray, action: np.ndarray, state_key: str = "") -> float | None:
+    """Return RMS(residual) / RMS(action), or None when the state is zero throughout."""
     rows = np.isfinite(state).all(axis=1) & np.isfinite(action).all(axis=1)
     state, action = state[rows], action[rows]
     if not state.shape[0] or float(np.sqrt(np.mean(state ** 2))) < 1e-9:
         return None
     action_rms = float(np.sqrt(np.mean(action ** 2)))
-    residual_rms = float(np.sqrt(np.mean((action - state) ** 2)))
+    residual = action - state
+    if state_key in ("left_wrist_pose", "right_wrist_pose") and state.shape[1] == 6:
+        from scipy.spatial.transform import Rotation
+
+        # Nearby wrist orientations can have opposite rotation vectors at pi.
+        r_state = Rotation.from_rotvec(state[:, 3:])
+        r_action = Rotation.from_rotvec(action[:, 3:])
+        residual[:, 3:] = (r_state.inv() * r_action).as_rotvec()
+    residual_rms = float(np.sqrt(np.mean(residual ** 2)))
     return min(residual_rms / action_rms, 1e6) if action_rms > 0 else 1e6
 
 
@@ -1103,7 +1111,7 @@ def _check_action_delta(
     bounds: list[tuple[int, int]], report: DatasetReport,
 ) -> dict[str, Any]:
     """Reject actions stored as deltas instead of absolute targets."""
-    scores = [_delta_score(state[s:e], action[s:e]) for s, e in bounds]
+    scores = [_delta_score(state[s:e], action[s:e], sk) for s, e in bounds]
     judged = [x for x in scores if x is not None]
     deltas = [x for x in judged if x > ACTION_DELTA_SCORE]
     check: dict[str, Any] = {
